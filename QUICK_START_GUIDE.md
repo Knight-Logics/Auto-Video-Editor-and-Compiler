@@ -8,15 +8,17 @@
 ## ⚡ QUICK START (30 seconds!)
 
 ### **Method 1: Double-Click Launcher (Easiest)**
-1. **Double-click** → `Launch_UO_Video_Compiler.bat`
+1. **Double-click** → `Launch_Creator.bat` (recommended) or `Launch_UO_Video_Compiler.bat`
 2. **Select** your video folder (where clips are stored)
 3. **Configure** trim duration (5-30 seconds recommended)  
 4. **Choose** music and intro (optional)
 5. **Click** "Compile Videos" and wait!
 
-### **Method 2: Python GUI**
-1. **Double-click** → `UOVidCompiler_GUI.py` 
+### **Method 2: Python GUI (supported)**
+1. Run → `UOVidCompiler_GUI_Tabbed.py` (preferred over the older single-window GUI)
 2. Follow same steps as above
+
+Trial: **5 free compiles** via Knight Account. Monthly plan is capped at **60 compiles/mo**.
 
 ---
 

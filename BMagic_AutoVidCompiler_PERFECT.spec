@@ -1,24 +1,34 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+import shutil
 
+SPEC_DIR = os.path.abspath(SPECPATH)
+
+datas = []
+for folder in ('icons', 'Music', 'Intros', 'creator_pack'):
+    full_path = os.path.join(SPEC_DIR, folder)
+    if os.path.isdir(full_path):
+        datas.append((folder, folder))
+
+binaries = []
+for tool in ('ffmpeg.exe', 'ffprobe.exe'):
+    local_candidate = os.path.join(SPEC_DIR, 'ffmpeg', tool)
+    if os.path.isfile(local_candidate):
+        binaries.append((local_candidate, 'ffmpeg'))
+    else:
+        found = shutil.which(os.path.splitext(tool)[0])
+        if found and os.path.isfile(found):
+            binaries.append((found, 'ffmpeg'))
+
+icon_path = os.path.join(SPEC_DIR, 'icons', 'AutoVideoCompiler_icon.ico')
+icon_arg = [icon_path] if os.path.isfile(icon_path) else None
 
 a = Analysis(
     ['UOVidCompiler_GUI.py'],
-    pathex=[],
-    binaries=[],
-    datas=[
-        ('icons', 'icons'),
-        ('Music', 'Music'),
-        ('Intros', 'Intros'),
-        ('ffmpeg', 'ffmpeg'),
-        ('Sound Effects', 'Sound Effects'),
-        ('Blue.mp4', '.'),
-        ('Blue2.mp4', '.'),
-        ('Lion.mp4', '.'),
-        ('Play.mp4', '.'),
-        ('Red.mp4', '.'),
-        ('UFO.mp4', '.'),
-    ],
-    hiddenimports=['cv2'],
+    pathex=[SPEC_DIR],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -47,5 +57,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['icons\\AutoVideoCompiler_icon.ico'],
+    icon=icon_arg,
 )

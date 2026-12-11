@@ -122,7 +122,7 @@ class CompilerGuiLogHandler(logging.Handler):
 
 class UOVidCompilerGUI:
     # Version info for auto-updates
-    VERSION = "1.3.8"  # Update this when releasing new versions
+    VERSION = "2.0.0"  # Update this when releasing new versions
     RELEASE_EXE_NAME = "Auto_Video_Compiler.exe"
     GITHUB_REPO = "Knight-Logics/Auto-Video-Editor-and-Compiler"  # GitHub repo for auto-updates
     UPDATE_USER_AGENT = "AutoVideoCompiler-Updater"
@@ -838,7 +838,7 @@ class UOVidCompilerGUI:
 
         ttk.Label(
             license_frame,
-            text="20 free compiles, then packs or monthly access",
+            text="5 free compiles, then packs or $10/mo (60 compiles)",
             style='Heading.TLabel',
             font=('Segoe UI', 8),
             justify='right',
@@ -1550,7 +1550,7 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
             self.license_status_var.set("License status unavailable")
 
     def ensure_compile_entitlement(self):
-        """Verify a compile may start; credits are consumed only after success."""
+        """Reserve a compile credit/trial use before starting; released automatically if compile fails or cancels."""
         if autovid_license is None:
             messagebox.showerror(
                 "License Error",
@@ -1559,37 +1559,57 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
             return False
 
         license_api = get_autovid_license()
-        ok, status, warning = license_api.can_compile_use()
+        self.active_compile_reservation_id = ""
+        ok, status, reservation_id, warning = license_api.reserve_compile(metadata={"source": "gui"})
         self.apply_license_status(status)
         if warning:
             self.log_warning(warning)
 
         if ok:
-            self.log_status("[LICENSE] Compile allowed — one credit is used only after a successful run.")
+            self.active_compile_reservation_id = str(reservation_id or "")
+            self.log_status("[LICENSE] Compile reserved — one use is committed only after a successful run.")
             return True
 
         self.show_checkout_window()
         messagebox.showinfo(
             "License Required",
-            str(warning or "Buy a credit pack or monthly unlimited access to continue.")
+            str(warning or "5 free compiles included. Buy a credit pack or $10/mo (60 compiles/mo) plan to continue.")
         )
         return False
 
     def consume_compile_entitlement_on_success(self):
-        """Record one compilation use after the output is created successfully."""
+        """Commit the reserved compilation use after the output is created successfully."""
         if autovid_license is None:
             return
         license_api = get_autovid_license()
-        ok, status, warning = license_api.consume_use()
+        reservation_id = str(getattr(self, "active_compile_reservation_id", "") or "").strip()
+        self.active_compile_reservation_id = ""
+        if reservation_id:
+            ok, status, warning = license_api.commit_compile(reservation_id)
+        else:
+            ok, status, warning = license_api.consume_use()
         self.apply_license_status(status)
         if warning:
             self.log_warning(warning)
         if ok:
             entitlement = status.get("entitlement", "use")
-            self.log_status(f"[LICENSE] Recorded one {entitlement} compilation use.")
+            self.log_status(f"[LICENSE] Committed one {entitlement} compilation use.")
         else:
-            self.log_warning("Compilation completed, but no license credit could be recorded. Please refresh licensing.")
-            self.show_checkout_window()
+            self.log_warning("Compilation completed, but license credit commit reported an issue. Please refresh licensing.")
+
+    def release_compile_entitlement_on_failure(self):
+        """Release any active compile reservation when compilation fails or is cancelled."""
+        if autovid_license is None:
+            return
+        reservation_id = str(getattr(self, "active_compile_reservation_id", "") or "").strip()
+        self.active_compile_reservation_id = ""
+        if not reservation_id:
+            return
+        license_api = get_autovid_license()
+        ok, status, warning = license_api.release_compile(reservation_id)
+        self.apply_license_status(status)
+        if warning and not ok:
+            self.log_warning(warning)
 
     def show_checkout_window(self):
         """Open the in-app purchase dialog. Stripe card entry stays on Stripe-hosted checkout."""
@@ -1623,7 +1643,7 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
         plans = [
             ("credits_5", "$5 - 5 compile credits"),
             ("credits_12", "$10 - 12 compile credits"),
-            ("monthly_unlimited", "$10/mo - unlimited compiles"),
+            ("monthly_unlimited", "$10/mo - up to 60 compiles/mo"),
         ]
 
         outer = tk.Frame(window, bg=self.colors['bg'], padx=18, pady=16)
@@ -1746,7 +1766,7 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
         window.title("Restore Auto Vid Compiler License")
         window.resizable(False, False)
         window.configure(bg=self.colors['bg'])
-        self.position_child_window(window, width=560, height=320, modal=True)
+        self.position_child_window(window, width=580, height=420, modal=True)
 
         try:
             ico_path = self.get_icon_path()
@@ -1755,8 +1775,9 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
         except Exception:
             pass
 
-        status_var = tk.StringVar(value="Enter the recovery email and key from your paid checkout.")
+        status_var = tk.StringVar(value="Restore via Email OTP (recommended) or your recovery key from checkout.")
         email_var = tk.StringVar(value=status.get("email", ""))
+        otp_var = tk.StringVar(value="")
         key_var = tk.StringVar(value=status.get("license_key", ""))
 
         outer = tk.Frame(window, bg=self.colors['bg'], padx=18, pady=16)
@@ -1764,11 +1785,11 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
 
         tk.Label(
             outer,
-            text="Restore Paid License",
+            text="Restore Paid License / Email OTP Sign-In",
             bg=self.colors['bg'],
             fg=self.colors['label_color'],
-            font=('Segoe UI', 15, 'bold')
-        ).pack(anchor='w', pady=(0, 10))
+            font=('Segoe UI', 14, 'bold')
+        ).pack(anchor='w', pady=(0, 8))
 
         tk.Label(
             outer,
@@ -1776,15 +1797,85 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
             bg=self.colors['bg'],
             fg=self.colors['label_color'],
             font=('Segoe UI', 9),
-            wraplength=500,
+            wraplength=520,
             justify='left'
-        ).pack(anchor='w', pady=(0, 12))
+        ).pack(anchor='w', pady=(0, 10))
 
-        tk.Label(outer, text="Recovery email:", bg=self.colors['bg'], fg=self.colors['label_color'], font=('Segoe UI', 9)).pack(anchor='w')
-        tk.Entry(outer, textvariable=email_var, width=46).pack(fill='x', pady=(4, 10))
+        tk.Label(outer, text="Account email:", bg=self.colors['bg'], fg=self.colors['label_color'], font=('Segoe UI', 9)).pack(anchor='w')
+        tk.Entry(outer, textvariable=email_var, width=46).pack(fill='x', pady=(4, 8))
 
-        tk.Label(outer, text="Recovery key:", bg=self.colors['bg'], fg=self.colors['label_color'], font=('Segoe UI', 9)).pack(anchor='w')
-        tk.Entry(outer, textvariable=key_var, width=46).pack(fill='x', pady=(4, 10))
+        tk.Label(outer, text="6-digit Email OTP code (no key needed):", bg=self.colors['bg'], fg=self.colors['label_color'], font=('Segoe UI', 9)).pack(anchor='w')
+        otp_row = tk.Frame(outer, bg=self.colors['bg'])
+        otp_row.pack(fill='x', pady=(4, 10))
+        tk.Entry(otp_row, textvariable=otp_var, width=20).pack(side='left', fill='x', expand=True)
+
+        def send_otp():
+            email = email_var.get().strip()
+            if not email:
+                status_var.set("Enter your account email first.")
+                return
+            status_var.set("Sending 6-digit verification code...")
+
+            def worker():
+                result = license_api.request_verification_code(email)
+                if result.get("ok"):
+                    self.root.after(0, lambda: status_var.set("Verification code sent! Check your email and enter the 6-digit code."))
+                else:
+                    err = str(result.get("error", "Could not send verification code."))
+                    self.root.after(0, lambda e=err: status_var.set(e))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def verify_otp():
+            email = email_var.get().strip()
+            code = otp_var.get().strip()
+            if not email or not code:
+                status_var.set("Enter both your account email and the 6-digit code.")
+                return
+            status_var.set("Verifying code and restoring account...")
+
+            def worker():
+                result = license_api.verify_code(email, code)
+                if result.get("ok"):
+                    self.root.after(0, lambda r=result: self.apply_license_status(r))
+                    msg = "Email verified and account restored onto this device."
+                    self.root.after(0, lambda: status_var.set(msg))
+                    self.root.after(0, lambda: self.log_status(f"[LICENSE] {msg}"))
+                    self.root.after(0, lambda: messagebox.showinfo("Account Restored", msg))
+                else:
+                    err = str(result.get("error", "Verification failed."))
+                    self.root.after(0, lambda e=err: status_var.set(e))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        tk.Button(
+            otp_row,
+            text="Send Code",
+            command=send_otp,
+            bg=self.colors['button'],
+            fg='white',
+            font=('Segoe UI', 9),
+            relief='raised',
+            padx=8,
+            pady=3,
+            cursor='hand2',
+        ).pack(side='left', padx=(6, 0))
+
+        tk.Button(
+            otp_row,
+            text="Verify & Restore",
+            command=verify_otp,
+            bg=self.colors['accent'],
+            fg='white',
+            font=('Segoe UI', 9, 'bold'),
+            relief='raised',
+            padx=8,
+            pady=3,
+            cursor='hand2',
+        ).pack(side='left', padx=(6, 0))
+
+        tk.Label(outer, text="Or recovery key:", bg=self.colors['bg'], fg=self.colors['label_color'], font=('Segoe UI', 9)).pack(anchor='w')
+        tk.Entry(outer, textvariable=key_var, width=46).pack(fill='x', pady=(4, 8))
 
         tk.Label(
             outer,
@@ -1792,12 +1883,12 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
             bg=self.colors['bg'],
             fg=self.colors['label_color'],
             font=('Segoe UI', 8),
-            wraplength=500,
+            wraplength=520,
             justify='left'
         ).pack(anchor='w', pady=(2, 0))
 
         button_row = tk.Frame(outer, bg=self.colors['bg'])
-        button_row.pack(fill='x', pady=(18, 0))
+        button_row.pack(fill='x', pady=(14, 0))
 
         def copy_key():
             key = key_var.get().strip()
@@ -1918,7 +2009,7 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
 
         def worker():
             result = license_api.confirm_session(self.checkout_session_id)
-            if result.get("ok") and result.get("paid"):
+            if result.get("ok") and (result.get("paid") or result.get("credited") or result.get("already_processed")):
                 recovery_note = license_api.recovery_summary(result)
                 self.checkout_session_id = ""
                 self.root.after(0, lambda: self.checkout_status_var.set(f"Payment confirmed. Credits added. {recovery_note}"))
@@ -3131,6 +3222,7 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
                 text="[OK] Compilation Complete! Click to Compile Again",
                 bg=self.colors['success'])
         elif cancelled:
+            self.release_compile_entitlement_on_failure()
             self.set_progress(0, "Cancelled")
             self.log_status("[STOP] Compilation cancelled — no credit was used.")
             messagebox.showinfo(
@@ -3142,6 +3234,7 @@ Ready to compile? Configure your settings above and click "Compile Videos"!
                 text="RUN VIDEO COMPILER",
                 bg=self.colors['button'])
         else:
+            self.release_compile_entitlement_on_failure()
             self.set_progress(0, "Failed")
             self.log_status("[ERROR] Compilation failed — no credit was used.")
             messagebox.showerror("Compilation Failed", 

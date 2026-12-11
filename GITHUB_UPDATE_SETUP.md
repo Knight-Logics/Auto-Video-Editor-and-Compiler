@@ -22,7 +22,7 @@ This must match the repository where release assets are published.
 ### 3. Push Code to GitHub
 
 ```powershell
-cd "E:\Auto Video Compiler"
+cd "C:\KnightApps\Applications Built\B-Magic Auto Vid Compiler"
 
 # Add all files
 git add .
@@ -61,7 +61,7 @@ git push origin v1.2.1
    - Auto Clipper tab imports cleanly
    ```
 6. **Attach the executable file**: Click "Attach binaries" and upload:
-   - `dist\BMagic_AutoVidCompiler_PERFECT.exe`
+   - `dist\Auto_Video_Compiler.exe`
 7. Click "Publish release"
 
 ### 5. For Future Updates
@@ -149,6 +149,6 @@ Users download the .exe once, then auto-updates forever!
 
 - Always test new version yourself before releasing
 - Write clear changelogs so users know what changed
-- Keep exe filename consistent: `BMagic_AutoVidCompiler_PERFECT.exe`
+- Keep exe filename consistent: `Auto_Video_Compiler.exe`
 - Can delete old releases to save space (keep last 3-5)
 - Tag format must match: `v1.2.1` (with 'v' prefix)

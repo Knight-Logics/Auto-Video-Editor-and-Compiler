@@ -18,8 +18,8 @@ VERSION = "1.2.1"  # Change to new version
 
 ### Step 2: Rebuild Executable
 ```powershell
-cd "E:\Auto Video Compiler"
-python -m PyInstaller BMagic_AutoVidCompiler_PERFECT.spec --clean --noconfirm
+cd "C:\KnightApps\Applications Built\B-Magic Auto Vid Compiler"
+.\build_release.ps1
 ```
 
 ### Step 3: Git Commit and Tag
@@ -46,7 +46,7 @@ git push origin v1.2.1
    - Video compilation now respects user-selected trim duration
    - Music files in any format now work correctly
    ```
-5. **Upload the .exe**: Drag from `dist/BMagic_AutoVidCompiler_PERFECT.exe`
+5. **Upload the .exe**: Drag from `dist/Auto_Video_Compiler.exe`
 6. Click **Publish release**
 
 ### Done! 
@@ -59,7 +59,7 @@ Users will automatically see update prompt next time they launch the app.
 - **Major change**: `1.2.0` → `2.0.0`
 
 ## Current Version
-**v1.3.8** - Intro cuts on template animation end; long SFX continues over gameplay clips
+**v2.0.0** - Single-pass NVENC GPU pipeline, FFmpeg PATH fallback, unified Knight Account billing (5 free compiles, 60/mo soft cap, Email OTP restore)
 
 ## Next Release Checklist
 - [ ] Update VERSION in UOVidCompiler_GUI.py

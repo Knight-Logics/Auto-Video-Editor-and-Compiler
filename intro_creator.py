@@ -78,16 +78,48 @@ def _run(cmd: List[str], timeout: int = 300) -> Tuple[bool, str]:
 
 
 def resolve_ffmpeg_tools(search_roots: Optional[List[str]] = None) -> Tuple[str, str]:
+    import shutil
+    import sys
+
     roots = list(search_roots or [])
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.insert(0, meipass)
     roots.append(os.path.dirname(os.path.abspath(__file__)))
     for root in roots:
-        ff = os.path.join(root, "ffmpeg", "ffmpeg.exe")
-        fp = os.path.join(root, "ffmpeg", "ffprobe.exe")
-        if os.path.isfile(ff) and os.path.isfile(fp):
-            return ff, fp
-    import shutil
+        for sub in ("ffmpeg", ""):
+            base = os.path.join(root, sub) if sub else root
+            ff = os.path.join(base, "ffmpeg.exe")
+            fp = os.path.join(base, "ffprobe.exe")
+            if os.path.isfile(ff) and os.path.isfile(fp):
+                return ff, fp
 
     return shutil.which("ffmpeg") or "", shutil.which("ffprobe") or ""
+
+
+def _intro_video_encode_args(ffmpeg: str, prefer_gpu: bool = True, crf: int = 20) -> List[str]:
+    """Return NVENC args when available, otherwise libx264 CPU args."""
+    try:
+        import UOVidCompiler
+
+        return UOVidCompiler.video_encode_args(prefer_gpu=prefer_gpu, crf=crf, ffmpeg_path=ffmpeg)
+    except Exception:
+        if prefer_gpu:
+            probe = _run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+                    "-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq",
+                    "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-f", "null", "-",
+                ],
+                timeout=15,
+            )
+            if probe[0]:
+                return [
+                    "-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq",
+                    "-rc", "vbr", "-cq", str(crf), "-b:v", "0",
+                ]
+        return ["-c:v", "libx264", "-preset", "fast", "-crf", str(crf)]
 
 
 def resolve_template_path(name: str, search_roots: Optional[List[str]] = None) -> str:
@@ -358,20 +390,21 @@ def build_intro_video(request: IntroBuildRequest) -> Tuple[bool, str]:
 
     filter_complex = ";".join(filter_parts)
     os.makedirs(os.path.dirname(os.path.abspath(request.output_path)), exist_ok=True)
-    cmd.extend(
-        [
+    enc_args = _intro_video_encode_args(ffmpeg, prefer_gpu=True, crf=20)
+    used_nvenc = "h264_nvenc" in enc_args
+
+    def _build_intro_cmd(video_args: List[str]) -> List[str]:
+        return [
+            *cmd,
             "-filter_complex",
             filter_complex,
             "-map",
             "[vout]",
             "-map",
             "[aout]",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "20",
+            *video_args,
+            "-pix_fmt",
+            "yuv420p",
             "-c:a",
             "aac",
             "-b:a",
@@ -386,9 +419,11 @@ def build_intro_video(request: IntroBuildRequest) -> Tuple[bool, str]:
             f"template_name={request.template_name}",
             request.output_path,
         ]
-    )
 
-    ok, err = _run(cmd, timeout=600)
+    ok, err = _run(_build_intro_cmd(enc_args), timeout=600)
+    if not ok and used_nvenc:
+        cpu_args = _intro_video_encode_args(ffmpeg, prefer_gpu=False, crf=20)
+        ok, err = _run(_build_intro_cmd(cpu_args), timeout=600)
     if ok and os.path.isfile(request.output_path):
         try:
             write_intro_metadata(

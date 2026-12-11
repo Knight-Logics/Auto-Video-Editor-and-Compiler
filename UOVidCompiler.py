@@ -168,9 +168,146 @@ def safe_print(text):
         ascii_text = text.encode('ascii', 'replace').decode('ascii')
         print(ascii_text, flush=True)
 
-# FFmpeg paths (included in package)
-FFMPEG_PATH = os.path.join(SCRIPT_DIR, "ffmpeg", "ffmpeg.exe")
-FFPROBE_PATH = os.path.join(SCRIPT_DIR, "ffmpeg", "ffprobe.exe")
+# FFmpeg paths (resolved dynamically: PyInstaller bundle -> local ffmpeg/ -> SCRIPT_DIR -> PATH)
+_NVENC_SUPPORT_CACHE = {}
+
+
+def resolve_ffmpeg_tools():
+    """Locate ffmpeg and ffprobe across PyInstaller bundle, local folder, and system PATH."""
+    exe_ext = ".exe" if os.name == "nt" else ""
+    ffmpeg_name = f"ffmpeg{exe_ext}"
+    ffprobe_name = f"ffprobe{exe_ext}"
+
+    search_dirs = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        search_dirs.append(os.path.join(meipass, "ffmpeg"))
+        search_dirs.append(meipass)
+    search_dirs.append(os.path.join(SCRIPT_DIR, "ffmpeg"))
+    search_dirs.append(SCRIPT_DIR)
+
+    ffmpeg_path = ""
+    ffprobe_path = ""
+
+    for directory in search_dirs:
+        if not directory or not os.path.isdir(directory):
+            continue
+        if not ffmpeg_path:
+            candidate = os.path.join(directory, ffmpeg_name)
+            if os.path.isfile(candidate):
+                ffmpeg_path = candidate
+        if not ffprobe_path:
+            candidate = os.path.join(directory, ffprobe_name)
+            if os.path.isfile(candidate):
+                ffprobe_path = candidate
+        if ffmpeg_path and ffprobe_path:
+            break
+
+    if not ffmpeg_path:
+        ffmpeg_path = shutil.which("ffmpeg") or ""
+    if not ffprobe_path:
+        ffprobe_path = shutil.which("ffprobe") or ""
+
+    return ffmpeg_path, ffprobe_path
+
+
+def _ensure_ffmpeg_tools():
+    """Ensure module-level FFMPEG_PATH and FFPROBE_PATH point to existing binaries."""
+    global FFMPEG_PATH, FFPROBE_PATH
+    if not (FFMPEG_PATH and os.path.isfile(FFMPEG_PATH)) or not (FFPROBE_PATH and os.path.isfile(FFPROBE_PATH)):
+        resolved_ff, resolved_fp = resolve_ffmpeg_tools()
+        if not (FFMPEG_PATH and os.path.isfile(FFMPEG_PATH)):
+            FFMPEG_PATH = resolved_ff
+        if not (FFPROBE_PATH and os.path.isfile(FFPROBE_PATH)):
+            FFPROBE_PATH = resolved_fp
+    return FFMPEG_PATH, FFPROBE_PATH
+
+
+def detect_nvenc_support(ffmpeg_path=None, force_refresh=False):
+    """Return True if the resolved ffmpeg binary can encode with h264_nvenc on this GPU."""
+    ff = ffmpeg_path or _ensure_ffmpeg_tools()[0]
+    if not ff or not os.path.isfile(ff):
+        return False
+    if not force_refresh and ff in _NVENC_SUPPORT_CACHE:
+        return _NVENC_SUPPORT_CACHE[ff]
+
+    probe_cmd = [
+        ff,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.1",
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p5",
+        "-tune",
+        "hq",
+        "-rc",
+        "vbr",
+        "-cq",
+        "23",
+        "-b:v",
+        "0",
+        "-f",
+        "null",
+        "-",
+    ]
+    supported = False
+    try:
+        proc = run_hidden(
+            probe_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        supported = proc.returncode == 0
+    except Exception:
+        supported = False
+
+    _NVENC_SUPPORT_CACHE[ff] = supported
+    logger.info("NVENC hardware encoding probe (%s): %s", ff, "available" if supported else "unavailable (CPU fallback)")
+    return supported
+
+
+def video_encode_args(prefer_gpu=True, crf=23, bitrate=None, ffmpeg_path=None):
+    """Return FFmpeg video encoder args using h264_nvenc when available, else libx264."""
+    use_gpu = bool(prefer_gpu) and detect_nvenc_support(ffmpeg_path=ffmpeg_path)
+    if use_gpu:
+        args = [
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p5",
+            "-tune",
+            "hq",
+            "-rc",
+            "vbr",
+            "-cq",
+            str(crf),
+            "-b:v",
+            str(bitrate) if bitrate else "0",
+        ]
+        return args
+
+    args = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        str(crf),
+    ]
+    if bitrate:
+        args.extend(["-b:v", str(bitrate)])
+    return args
+
+
+FFMPEG_PATH, FFPROBE_PATH = resolve_ffmpeg_tools()
 
 # ===== CONFIGURATION SECTION =====
 # Paths can be set via environment variables from GUI or edit these defaults
@@ -231,7 +368,8 @@ CONFIG = {
     "output_resolution": "2560x1056",  # S+ working resolution for wide compilations
     "output_fps": 30,
     "video_bitrate": "5000k",
-    "audio_bitrate": "192k"
+    "audio_bitrate": "192k",
+    "prefer_gpu": True,
 }
 # ===== END CONFIGURATION SECTION =====
 
@@ -291,26 +429,38 @@ def setup_check():
             issues.append("[WARNING] No video files found in input folder")
             safe_print(f"[WARNING] No video files found in: {CONFIG['video_folder']}")
     
-    # Check FFmpeg
-    if not os.path.exists(FFMPEG_PATH):
+    # Check FFmpeg & FFprobe (bundled or system PATH)
+    ffmpeg_bin, ffprobe_bin = _ensure_ffmpeg_tools()
+    if not ffmpeg_bin or not os.path.isfile(ffmpeg_bin):
         issues.append("[ERROR] FFmpeg not found")
-        safe_print(f"\n[ERROR] FFMPEG ERROR:")
-        safe_print(f"   FFmpeg not found at: {FFMPEG_PATH}")
+        safe_print("\n[ERROR] FFMPEG ERROR:")
+        safe_print("   FFmpeg not found in bundled ffmpeg/ folder or system PATH.")
     else:
-        safe_print(f"[OK] FFmpeg found: {FFMPEG_PATH}")
-        logger.info(f"FFmpeg verified at: {FFMPEG_PATH}")
-    
+        safe_print(f"[OK] FFmpeg found: {ffmpeg_bin}")
+        logger.info(f"FFmpeg verified at: {ffmpeg_bin}")
+
+    if not ffprobe_bin or not os.path.isfile(ffprobe_bin):
+        issues.append("[ERROR] FFprobe not found")
+        safe_print("\n[ERROR] FFPROBE ERROR:")
+        safe_print("   FFprobe not found in bundled ffmpeg/ folder or system PATH.")
+    else:
+        safe_print(f"[OK] FFprobe found: {ffprobe_bin}")
+        logger.info(f"FFprobe verified at: {ffprobe_bin}")
+
     # Check music folder
-    music_files = [f for f in os.listdir(CONFIG["music_folder"]) 
-                   if any(f.lower().endswith(ext) for ext in CONFIG["music_extensions"])]
-    safe_print(f"[MUSIC] Music tracks available: {len(music_files)}")
-    
+    if os.path.isdir(CONFIG["music_folder"]):
+        music_files = [f for f in os.listdir(CONFIG["music_folder"])
+                       if any(f.lower().endswith(ext) for ext in CONFIG["music_extensions"])]
+        safe_print(f"[MUSIC] Music tracks available: {len(music_files)}")
+    else:
+        safe_print("[MUSIC] Music folder not found (music disabled)")
+
     # Check intro folder
-    if CONFIG["use_intro"]:
-        intro_files = [f for f in os.listdir(CONFIG["intro_folder"]) 
+    if CONFIG["use_intro"] and os.path.isdir(CONFIG["intro_folder"]):
+        intro_files = [f for f in os.listdir(CONFIG["intro_folder"])
                       if any(f.lower().endswith(ext) for ext in CONFIG["intro_extensions"])]
         safe_print(f"[VIDEO] Intro media files available: {len(intro_files)}")
-    
+
     # Create output folder if it doesn't exist
     if not os.path.exists(CONFIG["output_folder"]):
         try:
@@ -323,7 +473,7 @@ def setup_check():
             logger.error(f"Failed to create output directory: {e}")
     else:
         safe_print(f"[OK] Output folder verified: {CONFIG['output_folder']}")
-    
+
     if issues:
         safe_print(f"\n[STOP] Found {len(issues)} issue(s) that need to be resolved:")
         for issue in issues:
@@ -331,31 +481,11 @@ def setup_check():
         safe_print("\nPlease fix these issues before running the compiler.")
         logger.warning(f"Setup validation failed: {', '.join(issues)}")
         return False
-    else:
-        safe_print("\n[CELEBRATE] All checks passed! Ready to compile videos.")
-        logger.info("Setup validation completed successfully")
-        return True
-        safe_print(f"Example: Change {CONFIG['video_folder']}")
-        safe_print(f"      To: C:\\Users\\JohnDoe\\Videos\\Captures")
-        return False
-    
-    # Check if video folder exists
-    if not os.path.exists(CONFIG["video_folder"]):
-        safe_print(f"\n[ERROR] Video folder not found: {CONFIG['video_folder']}")
-        safe_print("Please update CONFIG['video_folder'] to point to your video captures folder.")
-        return False
-    
-    # Check if FFmpeg is available (included in package)
-    if os.path.exists(FFMPEG_PATH) and os.path.exists(FFPROBE_PATH):
-        safe_print("[OK] FFmpeg found (included in package)")
-    else:
-        safe_print("\n[ERROR] FFmpeg files missing from package!")
-        safe_print(f"Expected: {FFMPEG_PATH}")
-        safe_print(f"Expected: {FFPROBE_PATH}")
-        safe_print("Please ensure the ffmpeg folder is included with this script.")
-        return False
-    
-    safe_print("[OK] Configuration looks good!")
+
+    nvenc_ok = detect_nvenc_support(ffmpeg_path=ffmpeg_bin)
+    safe_print(f"[GPU] Encoder: {'NVIDIA NVENC (h264_nvenc)' if nvenc_ok else 'CPU (libx264)'}")
+    safe_print("\n[CELEBRATE] All checks passed! Ready to compile videos.")
+    logger.info("Setup validation completed successfully")
     return True
 
 def auto_detect_paths():
@@ -402,15 +532,32 @@ def terminate_process_tree(process):
             pass
 
 
+def _split_windows_command(command):
+    """Split a command string on Windows while preserving backslashes."""
+    tokens = shlex.split(command, posix=False)
+    cleaned = []
+    for token in tokens:
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+            cleaned.append(token[1:-1])
+        else:
+            cleaned.append(token)
+    return cleaned
+
+
 def run_ffmpeg_command(command, timeout=60):
-    """Run an FFmpeg command and return the result with timeout"""
+    """Run an FFmpeg command (list or string) and return (ok, stdout, stderr) with timeout."""
     try:
         if cancellation_requested():
             return False, "", "Cancelled by user"
-        popen_command = shlex.split(command) if os.name == "nt" and isinstance(command, str) else command
+        if isinstance(command, str):
+            popen_command = _split_windows_command(command) if os.name == "nt" else command
+            use_shell = os.name != "nt"
+        else:
+            popen_command = list(command)
+            use_shell = False
         process = popen_hidden(
             popen_command,
-            shell=os.name != "nt",
+            shell=use_shell,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -710,10 +857,51 @@ def resolve_intro_visual_duration(intro_path, max_duration=7.0):
     return visual_duration, float(audio_duration)
 
 
+def _target_video_params():
+    """Return (width, height, fps) from CONFIG."""
+    res = str(CONFIG.get("output_resolution", "1920x1080") or "1920x1080")
+    try:
+        width, height = map(int, res.lower().split("x"))
+    except Exception:
+        width, height = 1920, 1080
+    fps = int(CONFIG.get("output_fps", 30) or 30)
+    return width, height, fps
+
+
+def _build_normalize_vf(prefix_filters=None):
+    """Build single-pass normalize video filter matching target resolution, fps, and yuv420p."""
+    width, height, fps = _target_video_params()
+    parts = []
+    if prefix_filters:
+        parts.append(prefix_filters)
+    parts.append(
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
+        f"fps={fps},format=yuv420p"
+    )
+    return ",".join(parts)
+
+
+def _run_video_encode_with_fallback(build_cmd, timeout=120, crf=23, bitrate=None):
+    """Execute an FFmpeg encode using NVENC when enabled, falling back to libx264 on failure."""
+    ffmpeg_bin, _ = _ensure_ffmpeg_tools()
+    prefer_gpu = bool(CONFIG.get("prefer_gpu", True))
+    enc_args = video_encode_args(prefer_gpu=prefer_gpu, crf=crf, bitrate=bitrate, ffmpeg_path=ffmpeg_bin)
+    used_nvenc = "h264_nvenc" in enc_args
+    cmd = build_cmd(ffmpeg_bin, enc_args)
+    success, stdout, stderr = run_ffmpeg_command(cmd, timeout=timeout)
+    if not success and used_nvenc and not cancellation_requested():
+        logger.warning("NVENC encode failed; retrying with CPU libx264 fallback: %s", (stderr or "")[-400:])
+        cpu_args = video_encode_args(prefer_gpu=False, crf=crf, bitrate=bitrate, ffmpeg_path=ffmpeg_bin)
+        cmd = build_cmd(ffmpeg_bin, cpu_args)
+        success, stdout, stderr = run_ffmpeg_command(cmd, timeout=timeout)
+    return success, stdout, stderr
+
+
 def extract_intro_clip(input_path, output_path, max_duration=7.0, tail_audio_path=None):
     """
-    Prepare intro for compilation: video cuts at template length; optional SFX tail
-    overlaps the first gameplay clips.
+    Prepare intro for compilation in a single normalized pass (target res/fps/yuv420p + 44.1kHz stereo AAC):
+    video cuts at template length; optional SFX tail overlaps the first gameplay clips.
     Returns (success, visual_duration_seconds, tail_audio_created).
     """
     visual_duration, audio_duration = resolve_intro_visual_duration(input_path, max_duration)
@@ -722,24 +910,36 @@ def extract_intro_clip(input_path, output_path, max_duration=7.0, tail_audio_pat
         return False, 0.0, False
 
     cut = f"{visual_duration:.3f}"
-    vf = f"trim=duration={cut},setpts=PTS-STARTPTS"
-    af = f"atrim=0:{cut},asetpts=PTS-STARTPTS"
+    vf = _build_normalize_vf(prefix_filters=f"trim=duration={cut},setpts=PTS-STARTPTS")
+    af = f"atrim=0:{cut},asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    audio_present = has_audio_stream(input_path)
 
-    if has_audio_stream(input_path):
-        command = (
-            f'"{FFMPEG_PATH}" -y -ss 0 -i "{input_path}" '
-            f'-vf "{vf}" -af "{af}" '
-            f'-c:v libx264 -preset fast -crf 23 -c:a aac -b:a {CONFIG["audio_bitrate"]} "{output_path}"'
-        )
-    else:
-        command = (
-            f'"{FFMPEG_PATH}" -y -ss 0 -i "{input_path}" '
-            f'-vf "{vf}" '
-            f'-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -t {cut} '
-            f'-c:v libx264 -preset fast -crf 23 -c:a aac -b:a {CONFIG["audio_bitrate"]} -shortest "{output_path}"'
-        )
+    def _build_cmd(ffmpeg_bin, enc_args):
+        if audio_present:
+            return [
+                ffmpeg_bin, "-y", "-ss", "0", "-i", input_path,
+                "-vf", vf,
+                "-af", af,
+                *enc_args,
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+                "-movflags", "+faststart",
+                output_path,
+            ]
+        return [
+            ffmpeg_bin, "-y", "-ss", "0", "-i", input_path,
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-t", cut,
+            "-vf", vf,
+            *enc_args,
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+            "-shortest",
+            "-movflags", "+faststart",
+            output_path,
+        ]
 
-    success, stdout, stderr = run_ffmpeg_command(command, timeout=90)
+    success, stdout, stderr = _run_video_encode_with_fallback(_build_cmd, timeout=120, crf=23)
     if not success:
         safe_print(f"[ERROR] Error extracting intro from {input_path}: {stderr}")
         return False, visual_duration, False
@@ -747,10 +947,13 @@ def extract_intro_clip(input_path, output_path, max_duration=7.0, tail_audio_pat
     tail_created = False
     tail_duration = audio_duration - visual_duration
     if tail_audio_path and tail_duration > 0.08:
-        tail_command = (
-            f'"{FFMPEG_PATH}" -y -ss {visual_duration:.3f} -i "{input_path}" -t {tail_duration:.3f} '
-            f'-vn -c:a aac -b:a {CONFIG["audio_bitrate"]} "{tail_audio_path}"'
-        )
+        ffmpeg_bin, _ = _ensure_ffmpeg_tools()
+        tail_command = [
+            ffmpeg_bin, "-y", "-ss", f"{visual_duration:.3f}", "-i", input_path,
+            "-t", f"{tail_duration:.3f}", "-vn",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+            tail_audio_path,
+        ]
         tail_ok, _, tail_err = run_ffmpeg_command(tail_command, timeout=60)
         if tail_ok and os.path.isfile(tail_audio_path):
             tail_created = True
@@ -762,31 +965,53 @@ def extract_intro_clip(input_path, output_path, max_duration=7.0, tail_audio_pat
 
     return True, visual_duration, tail_created
 
+
 def extract_last_n_seconds(input_path, output_path, duration=5.0):
-    """Extract the last N seconds from a video"""
+    """Extract the last N seconds from a video in a single normalized pass."""
     width, height, total_duration = get_video_info(input_path)
-    
+
     if total_duration is None or total_duration <= 0:
         print(f"Warning: Could not get duration for {input_path}")
         return False
 
     if total_duration <= duration:
-        # If video is shorter than requested duration, use the whole video
-        start_time = 0
+        start_time = 0.0
         extract_duration = total_duration
     else:
         start_time = total_duration - duration
         extract_duration = duration
 
-    # Extract the clip
-    if has_audio_stream(input_path):
-        # Video has audio - extract normally
-        command = f'"{FFMPEG_PATH}" -y -ss {start_time} -i "{input_path}" -t {extract_duration} -c:v libx264 -preset fast -crf 23 -c:a aac -b:a {CONFIG["audio_bitrate"]} "{output_path}"'
-    else:
-        # Video has no audio - add silent audio track
-        command = f'"{FFMPEG_PATH}" -y -ss {start_time} -i "{input_path}" -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -t {extract_duration} -c:v libx264 -preset fast -crf 23 -c:a aac -b:a {CONFIG["audio_bitrate"]} -shortest "{output_path}"'
+    vf = _build_normalize_vf()
+    af = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    audio_present = has_audio_stream(input_path)
 
-    success, stdout, stderr = run_ffmpeg_command(command)
+    def _build_cmd(ffmpeg_bin, enc_args):
+        if audio_present:
+            return [
+                ffmpeg_bin, "-y", "-ss", f"{start_time:.3f}", "-i", input_path,
+                "-t", f"{extract_duration:.3f}",
+                "-vf", vf,
+                "-af", af,
+                *enc_args,
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+                "-movflags", "+faststart",
+                output_path,
+            ]
+        return [
+            ffmpeg_bin, "-y", "-ss", f"{start_time:.3f}", "-i", input_path,
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-t", f"{extract_duration:.3f}",
+            "-vf", vf,
+            *enc_args,
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+            "-shortest",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+
+    success, stdout, stderr = _run_video_encode_with_fallback(_build_cmd, timeout=120, crf=23)
     if not success:
         print(f"Error extracting from {input_path}: {stderr}")
 
@@ -794,16 +1019,15 @@ def extract_last_n_seconds(input_path, output_path, duration=5.0):
 
 
 def extract_smart_clip(input_path, output_path, start_time, extract_duration):
-    """Extract a clip with precise start time and duration to avoid overlaps"""
+    """Extract a clip with precise start time and duration in a single normalized pass."""
     width, height, total_duration = get_video_info(input_path)
-    
+
     if total_duration is None or total_duration <= 0:
         print(f"Warning: Could not get duration for {input_path}")
         return False
-    
-    # Validate extraction parameters
+
     if start_time < 0:
-        start_time = 0
+        start_time = 0.0
     if start_time >= total_duration:
         print(f"Warning: Start time {start_time}s exceeds video duration {total_duration}s")
         return False
@@ -812,19 +1036,43 @@ def extract_smart_clip(input_path, output_path, start_time, extract_duration):
     if extract_duration <= 0:
         print(f"Warning: No content to extract (duration would be {extract_duration}s)")
         return False
-    
+
     logger.info(f"Smart extract: {input_path} -> start={start_time:.3f}s, duration={extract_duration:.3f}s")
-    
-    # Extract the clip with precise timing
-    if has_audio_stream(input_path):
-        command = f'"{FFMPEG_PATH}" -y -ss {start_time} -i "{input_path}" -t {extract_duration} -c:v libx264 -preset fast -crf 23 -c:a aac -b:a {CONFIG["audio_bitrate"]} "{output_path}"'
-    else:
-        command = f'"{FFMPEG_PATH}" -y -ss {start_time} -i "{input_path}" -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -t {extract_duration} -c:v libx264 -preset fast -crf 23 -c:a aac -b:a {CONFIG["audio_bitrate"]} -shortest "{output_path}"'
-    
-    success, stdout, stderr = run_ffmpeg_command(command)
+
+    vf = _build_normalize_vf()
+    af = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    audio_present = has_audio_stream(input_path)
+
+    def _build_cmd(ffmpeg_bin, enc_args):
+        if audio_present:
+            return [
+                ffmpeg_bin, "-y", "-ss", f"{start_time:.3f}", "-i", input_path,
+                "-t", f"{extract_duration:.3f}",
+                "-vf", vf,
+                "-af", af,
+                *enc_args,
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+                "-movflags", "+faststart",
+                output_path,
+            ]
+        return [
+            ffmpeg_bin, "-y", "-ss", f"{start_time:.3f}", "-i", input_path,
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-t", f"{extract_duration:.3f}",
+            "-vf", vf,
+            *enc_args,
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+            "-shortest",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+
+    success, stdout, stderr = _run_video_encode_with_fallback(_build_cmd, timeout=120, crf=23)
     if not success:
         print(f"Error extracting smart clip from {input_path}: {stderr}")
-    
+
     return success
 
 
@@ -1093,16 +1341,39 @@ def order_smart_clips_for_output(smart_clips):
 
 
 def standardize_clip(input_path, output_path):
-    """Standardize a video clip to consistent format"""
-    target_resolution = CONFIG["output_resolution"]
-    target_fps = CONFIG["output_fps"]
-    
-    command = f'"{FFMPEG_PATH}" -y -i "{input_path}" -vf "scale={target_resolution}:force_original_aspect_ratio=decrease,pad={target_resolution}:(ow-iw)/2:(oh-ih)/2,fps={target_fps}" -c:v libx264 -preset fast -crf 23 -c:a aac -b:a {CONFIG["audio_bitrate"]} "{output_path}"'
-    
-    success, stdout, stderr = run_ffmpeg_command(command)
+    """Standardize a video clip to consistent target format in a single pass."""
+    vf = _build_normalize_vf()
+    af = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    audio_present = has_audio_stream(input_path)
+
+    def _build_cmd(ffmpeg_bin, enc_args):
+        if audio_present:
+            return [
+                ffmpeg_bin, "-y", "-i", input_path,
+                "-vf", vf,
+                "-af", af,
+                *enc_args,
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+                "-movflags", "+faststart",
+                output_path,
+            ]
+        return [
+            ffmpeg_bin, "-y", "-i", input_path,
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-vf", vf,
+            *enc_args,
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+            "-shortest",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+
+    success, stdout, stderr = _run_video_encode_with_fallback(_build_cmd, timeout=120, crf=23)
     if not success:
         print(f"Error standardizing {input_path}: {stderr}")
-    
+
     return success
 
 def get_video_files(folder):
@@ -1343,6 +1614,74 @@ def create_music_playlist(temp_dir, total_duration):
             logger.warning("Failed to create music playlist, using single track")
             return playlist_tracks[0]
 
+def _parse_fps(rate_str):
+    """Parse FFprobe fractional frame rate like '30/1' -> 30.0."""
+    try:
+        raw = str(rate_str or "").strip()
+        if "/" in raw:
+            num, den = raw.split("/", 1)
+            den_f = float(den)
+            return float(num) / den_f if den_f else 0.0
+        return float(raw)
+    except Exception:
+        return 0.0
+
+
+def _probe_stream_signature(video_path):
+    """Return a comparable dict of video/audio stream properties for stream-copy concat checks."""
+    _, ffprobe_bin = _ensure_ffmpeg_tools()
+    cmd = [
+        ffprobe_bin, "-v", "quiet", "-print_format", "json",
+        "-show_streams", "-show_format", video_path,
+    ]
+    ok, stdout, _ = run_ffmpeg_command(cmd, timeout=30)
+    if not ok:
+        return None
+    try:
+        data = json.loads(stdout or "{}")
+        streams = data.get("streams", [])
+        v_streams = [s for s in streams if s.get("codec_type") == "video"]
+        a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        if not v_streams or not a_streams:
+            return None
+        v = v_streams[0]
+        a = a_streams[0]
+        fps = _parse_fps(v.get("avg_frame_rate")) or _parse_fps(v.get("r_frame_rate"))
+        v_dur = float(v.get("duration") or data.get("format", {}).get("duration") or 0)
+        return {
+            "v_codec": str(v.get("codec_name") or "").lower(),
+            "width": int(v.get("width") or 0),
+            "height": int(v.get("height") or 0),
+            "pix_fmt": str(v.get("pix_fmt") or "").lower(),
+            "fps": round(fps, 2),
+            "a_codec": str(a.get("codec_name") or "").lower(),
+            "sample_rate": int(a.get("sample_rate") or 0),
+            "channels": int(a.get("channels") or 0),
+            "duration": v_dur,
+        }
+    except Exception:
+        return None
+
+
+def _clip_matches_target(sig, target_w, target_h, target_fps, max_duration=None):
+    """Return True if a probed clip already matches the normalized H.264/AAC target spec."""
+    if not sig:
+        return False
+    if sig["v_codec"] != "h264":
+        return False
+    if sig["width"] != target_w or sig["height"] != target_h:
+        return False
+    if sig["pix_fmt"] != "yuv420p":
+        return False
+    if abs(sig["fps"] - float(target_fps)) > 0.5:
+        return False
+    if sig["a_codec"] != "aac" or sig["sample_rate"] != 44100 or sig["channels"] != 2:
+        return False
+    if max_duration is not None and max_duration > 0.05 and sig["duration"] > max_duration + 0.2:
+        return False
+    return True
+
+
 def concatenate_videos(
     video_list,
     output_path,
@@ -1351,79 +1690,103 @@ def concatenate_videos(
     intro_visual_duration=0.0,
     music_after_intro=False,
 ):
-    """Concatenate videos using FFmpeg with pre-normalization for reliability"""
+    """Concatenate videos using zero-reencode stream copy when clips already match, else single-pass NVENC normalize."""
     if not video_list:
         print("No videos to concatenate")
         return False
-    
+
+    work_dir = tempfile.mkdtemp(prefix="bmagic_concat_")
     try:
-        # Parse output resolution for normalization
-        width, height = map(int, CONFIG["output_resolution"].split('x'))
-        
-        # Step 1: Normalize all videos to identical parameters (prevents freezing)
-        normalized_videos = []
-        safe_print(f"[PROCESS] Step 1: Normalizing {len(video_list)} videos for compatibility...")
-        
+        ffmpeg_bin, _ = _ensure_ffmpeg_tools()
+        width, height, target_fps = _target_video_params()
+
+        # Step 1: Check whether all clips already match target format (single-pass extracted clips do!)
+        ready_videos = []
+        created_norm_files = []
+        reencoded_count = 0
+
         for i, video in enumerate(video_list):
-            safe_print(f"   [VIDEO] Normalizing video {i+1}/{len(video_list)}...")
-            normalized_path = os.path.join(tempfile.gettempdir(), f"normalized_{i}.mp4")
+            max_dur = intro_visual_duration if (i == 0 and intro_visual_duration > 0.05) else None
+            sig = _probe_stream_signature(video)
+            if _clip_matches_target(sig, width, height, target_fps, max_duration=max_dur):
+                ready_videos.append(video)
+                continue
+
+            reencoded_count += 1
+            safe_print(f"   [VIDEO] Normalizing heterogeneous clip {i+1}/{len(video_list)}...")
+            normalized_path = os.path.join(work_dir, f"normalized_{i}.mp4")
 
             if i == 0 and intro_visual_duration > 0.05:
                 intro_cut = f"{intro_visual_duration:.3f}"
                 safe_print(
                     f"      [INTRO] Hard trim to {intro_cut}s video (SFX may continue over clips after this)"
                 )
-                vf = (
-                    f"trim=duration={intro_cut},setpts=PTS-STARTPTS,"
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={CONFIG['output_fps']}"
-                )
+                vf = _build_normalize_vf(prefix_filters=f"trim=duration={intro_cut},setpts=PTS-STARTPTS")
                 af = (
                     f"atrim=0:{intro_cut},asetpts=PTS-STARTPTS,"
                     f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
                 )
             else:
-                vf = (
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={CONFIG['output_fps']}"
-                )
+                vf = _build_normalize_vf()
                 af = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
 
-            normalize_cmd = (
-                f'"{FFMPEG_PATH}" -y -i "{video}" '
-                f'-vf "{vf}" '
-                f'-af "{af}" '
-                f'-c:v libx264 -preset fast -b:v {CONFIG["video_bitrate"]} '
-                f'-c:a aac -b:a {CONFIG["audio_bitrate"]} '
-                f'"{normalized_path}"'
-            )
-            
-            success, stdout, stderr = run_ffmpeg_command(normalize_cmd, timeout=120)  # Longer timeout for normalization
+            audio_present = has_audio_stream(video)
+
+            def _build_norm_cmd(ff_bin, enc_args, _video=video, _vf=vf, _af=af, _out=normalized_path, _has_a=audio_present):
+                if _has_a:
+                    return [
+                        ff_bin, "-y", "-i", _video,
+                        "-vf", _vf,
+                        "-af", _af,
+                        *enc_args,
+                        "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+                        _out,
+                    ]
+                return [
+                    ff_bin, "-y", "-i", _video,
+                    "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                    "-vf", _vf,
+                    *enc_args,
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", str(CONFIG["audio_bitrate"]),
+                    "-shortest",
+                    _out,
+                ]
+
+            success, stdout, stderr = _run_video_encode_with_fallback(_build_norm_cmd, timeout=120, crf=23)
             if not success:
-                safe_print(f"      [ERROR] Failed to normalize video {i+1}")
+                safe_print(f"      [ERROR] Failed to normalize video {i+1}: {stderr}")
                 return False
-            
-            normalized_videos.append(normalized_path)
-        
-        # Step 2: Create temporary concatenated video using concat demuxer (now safe)
-        temp_video = os.path.join(tempfile.gettempdir(), "temp_concatenated.mp4")
-        concat_file = os.path.join(tempfile.gettempdir(), "concat_list.txt")
-        
-        with open(concat_file, 'w') as f:
-            for video in normalized_videos:
-                f.write(f"file '{video}'\n")
-        
-        safe_print(f"[PROCESS] Step 2: Concatenating normalized videos...")
-        concat_command = (
-            f'"{FFMPEG_PATH}" -y -f concat -safe 0 -i "{concat_file}" '
-            f'-c copy "{temp_video}"'
-        )
-        
-        success, stdout, stderr = run_ffmpeg_command(concat_command, timeout=180)  # Even longer for concatenation
+
+            ready_videos.append(normalized_path)
+            created_norm_files.append(normalized_path)
+
+        if reencoded_count == 0:
+            safe_print(f"[PROCESS] Step 1: All {len(video_list)} clips already normalized — zero re-encode stream copy!")
+        else:
+            safe_print(f"[PROCESS] Step 1: Normalized {reencoded_count}/{len(video_list)} heterogeneous clip(s).")
+
+        # Step 2: Concatenate using concat demuxer with -c copy
+        temp_video = os.path.join(work_dir, "temp_concatenated.mp4")
+        concat_file = os.path.join(work_dir, "concat_list.txt")
+
+        with open(concat_file, "w", encoding="utf-8") as f:
+            for video in ready_videos:
+                escaped = os.path.abspath(video).replace("'", "'\\''")
+                f.write(f"file '{escaped}'\n")
+
+        safe_print("[PROCESS] Step 2: Concatenating clips via stream copy (-c copy)...")
+        concat_command = [
+            ffmpeg_bin, "-y", "-f", "concat", "-safe", "0",
+            "-i", concat_file, "-c", "copy", "-movflags", "+faststart", temp_video,
+        ]
+
+        success, stdout, stderr = run_ffmpeg_command(concat_command, timeout=180)
         if not success:
-            safe_print(f"      [ERROR] Failed to concatenate videos")
+            safe_print(f"      [ERROR] Failed to concatenate videos: {stderr}")
             return False
-        
+
         # Step 3: Mix audio (background music + optional intro SFX tail over gameplay)
         has_tail = intro_audio_tail and os.path.isfile(intro_audio_tail) and intro_visual_duration >= 0
         intro_delay_ms = int(float(intro_visual_duration) * 1000)
@@ -1433,14 +1796,14 @@ def concatenate_videos(
             safe_print(f"      [MUSIC] Background music starts after intro ({intro_visual_duration:.1f}s)")
 
         if music_playlist or has_tail:
-            safe_print(f"[MUSIC] Step 3: Mixing final audio...")
-            inputs = [f'-i "{temp_video}"']
+            safe_print("[MUSIC] Step 3: Mixing final audio...")
+            cmd = [ffmpeg_bin, "-y", "-i", temp_video]
             filter_parts = []
             input_index = 1
             music_stream = None
 
             if music_playlist:
-                inputs.append(f'-i "{music_playlist}"')
+                cmd.extend(["-i", music_playlist])
                 if music_delay_ms > 0:
                     filter_parts.append(
                         f"[{input_index}:a]adelay={music_delay_ms}|{music_delay_ms}[musicbed]"
@@ -1451,7 +1814,7 @@ def concatenate_videos(
                 input_index += 1
 
             if has_tail:
-                inputs.append(f'-i "{intro_audio_tail}"')
+                cmd.extend(["-i", intro_audio_tail])
                 filter_parts.append(
                     f"[{input_index}:a]adelay={intro_delay_ms}|{intro_delay_ms},volume=1.0[intro_tail]"
                 )
@@ -1472,47 +1835,41 @@ def concatenate_videos(
                 )
 
             filter_complex = ";".join(filter_parts)
-            final_command = (
-                f'"{FFMPEG_PATH}" -y {" ".join(inputs)} '
-                f'-filter_complex "{filter_complex}" '
-                f'-map "0:v" -map "[finalaudio]" '
-                f'-c:v copy -c:a aac -b:a {CONFIG["audio_bitrate"]} '
-                f'"{output_path}"'
-            )
+            cmd.extend([
+                "-filter_complex", filter_complex,
+                "-map", "0:v", "-map", "[finalaudio]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", str(CONFIG["audio_bitrate"]),
+                "-movflags", "+faststart",
+                output_path,
+            ])
 
-            success, stdout, stderr = run_ffmpeg_command(final_command, timeout=240)
+            success, stdout, stderr = run_ffmpeg_command(cmd, timeout=240)
             if not success:
-                safe_print(f"      [WARNING] Failed to mix final audio, saving without overlay...")
+                safe_print("      [WARNING] Failed to mix final audio, saving without overlay...")
                 logger.warning(f"Final audio mix failed: {stderr}")
                 try:
                     shutil.move(temp_video, output_path)
-                    safe_print(f"      [OK] Video created (audio mix skipped)")
+                    safe_print("      [OK] Video created (audio mix skipped)")
                 except Exception as e:
                     safe_print(f"      [ERROR] Failed to save video: {e}")
                     return False
         else:
             shutil.move(temp_video, output_path)
-        
-        # Clean up temporary files
+
         try:
-            if os.path.exists(concat_file):
-                os.remove(concat_file)
-            if os.path.exists(temp_video) and temp_video != output_path:
-                os.remove(temp_video)
-            for norm_video in normalized_videos:
-                if os.path.exists(norm_video):
-                    os.remove(norm_video)
             if intro_audio_tail and os.path.exists(intro_audio_tail):
                 os.remove(intro_audio_tail)
-        except:
+        except Exception:
             pass
-        
-        safe_print(f"   [OK] Video compilation completed successfully!")
+
+        safe_print("   [OK] Video compilation completed successfully!")
         return True
-        
+
     except Exception as e:
         print(f"Error during concatenation: {e}")
         return False
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 def main():
     """Enhanced main execution function with progress tracking"""

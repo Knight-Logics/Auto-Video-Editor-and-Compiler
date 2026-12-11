@@ -50,3 +50,5 @@ htmlcov/
 *.egg-info/
 pip-wheel-metadata/
 localpycs/
+*.bak-*
+scratch/
